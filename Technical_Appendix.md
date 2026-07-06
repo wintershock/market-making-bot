@@ -1,101 +1,83 @@
 # Technical Appendix
 ## Event-Driven Market-Making Backtest for ETH Perpetual Futures
 
-**Version:** Final 1.0  
-**Verified:** 6 July 2026  
+**Version:** 1.0  
 **Data period:** 19 March 2026 to 21 March 2026  
 **Instrument:** ETH perpetual futures  
-**Purpose:** Document the backtest mechanics, accounting conventions, execution assumptions, robustness checks, and known limitations underlying the main report.
-
-> **Status:** All **[VERIFY IN CODE]** placeholders have been resolved against the committed repository. Code locations, parameter values, and numerical results were verified on 6 July 2026. No performance statements were changed without rerunning the associated experiment.
 
 ---
 
 ## 1. Purpose and Scope
 
-The main report presents the strategy intuition and the headline empirical findings. This appendix documents how those findings were produced. Its purpose is to make the backtest auditable: a reviewer should be able to understand (i) what information was available at each decision point, (ii) how orders were placed, cancelled, and filled, (iii) how inventory and PnL were accounted for, and (iv) which conclusions remain sensitive to modelling assumptions.
+The main report presents the strategy rationale and headline findings. This appendix documents the mechanics behind those findings: the data stream, event ordering, order lifecycle, fill assumptions, accounting conventions, robustness checks, and interpretation limits.
 
-The system is an event-driven simulator for a passive market-making strategy in ETH perpetual futures. It replays three trading days of L2 order-book snapshots, market trades, and funding-rate observations from 19 March 2026 through 21 March 2026. The strategy continuously maintains bid and ask quotations around a short-horizon reference price, subject to inventory controls and an adverse-selection timing guard.
+The system is an event-driven simulator for a passive ETH perpetual-futures market-making strategy. It replays three days of L2 order-book snapshots, market trades, and funding-rate observations. The strategy maintains bid and ask quotations around a short-horizon reference price, while using inventory controls and an adverse-selection timing guard to limit directional exposure.
 
-The backtest is designed to answer a narrow question:
+The narrow question addressed is:
 
-> Given the observed market-data stream and a stated set of execution assumptions, does an inventory-aware passive quoting policy produce better trading quality and more robust PnL than simpler alternatives?
+> Under the observed market-data stream and the stated execution assumptions, does an inventory-aware passive quoting policy improve trading quality and PnL relative to simpler alternatives?
 
-It is **not** intended to establish that the strategy is production-ready, that the observed edge will persist beyond three days, or that the simulator fully reproduces a live exchange matching engine.
+The study is not a claim of production readiness, long-run profitability, or full replication of a live exchange matching engine.
 
 ---
 
 ## 2. Data, Event Stream, and Information Set
 
-### 2.1 Data inputs
+### 2.1 Data inputs and quality checks
 
-The replay uses the following data sources for each trading day:
+For each trading day, the replay uses:
 
-| Input | Role in the simulation | Key use |
+| Input | Role in simulation | Main use |
 |---|---|---|
-| L2 order-book snapshots | Best prices and displayed depth, plus deeper levels where available | Reference price, order-book imbalance, volatility estimates, quote validity, queue modelling |
+| L2 order-book snapshots | Best prices, displayed depth, and deeper levels where available | Reference price, order-book imbalance, volatility, quote validity, and queue modelling |
 | Trade prints | Exogenous aggressive trading activity | Passive-fill simulation and fill size |
-| Funding-rate observations | Periodic perpetual-futures funding | Funding PnL and optional inventory-target adjustment |
+| Funding-rate observations | Perpetual-futures funding | Funding PnL and optional inventory-target adjustment |
 
-The data-quality checks performed before strategy evaluation include timestamp ordering, duplicate timestamps, crossed-book detection, monotonicity of price levels, invalid or non-positive displayed quantities, and unusually long data gaps. The purpose is not merely data hygiene: a crossed or malformed book can create fictitious fills or invalid reference prices.
+Before the strategy is evaluated, the data are checked for timestamp ordering, duplicate timestamps, crossed books, level monotonicity, invalid quantities, and unusually long gaps. These checks matter directly for backtesting: malformed books or inconsistent timestamps can create fictitious fills or invalid reference prices.
 
-**✅ Verified.** Data validation script: `notebooks/01_data_quality.py`. Output: `reports/data_quality.md` (auto-generated). Key findings across three days:
-
-| Check | 03-19 | 03-20 | 03-21 |
-|---|---|---|---|
-| OB rows | 1,434,475 | 1,347,884 | 799,218 |
-| Duplicate timestamps (OB) | 0 | 0 | 0 |
+| Check | 19 Mar | 20 Mar | 21 Mar |
+|---|---:|---:|---:|
+| Order-book rows | 1,434,475 | 1,347,884 | 799,218 |
+| Duplicate order-book timestamps | 0 | 0 | 0 |
 | Out-of-order timestamps | 0 | 0 | 0 |
 | Crossed book | 0 | 0 | 0 |
-| NaN / zero / negative qty | 0 | 0 | 0 |
-| Gaps > 1 s | 10 | 44 | 522 |
+| NaN, zero, or negative displayed quantity | 0 | 0 | 0 |
+| Gaps longer than 1 second | 10 | 44 | 522 |
 | Trade rows | 29,347 | 23,543 | 17,666 |
 | Duplicate trade timestamps | 9,433 | 7,522 | 4,575 |
-| Mid-price range (USD) | 2099–2233 | 2116–2176 | 2070–2168 |
+| Mid-price range (USD) | 2,099–2,233 | 2,116–2,176 | 2,070–2,168 |
 
-Trade duplicate timestamps reflect multiple trades occurring at the same millisecond boundary (a known exchange characteristic); they are all retained because prices and sizes are distinct. Day 3 has significantly more data gaps (522 gaps > 1 s) owing to reduced trading activity. OB–trade cross-alignment check showed 5–16% of sampled trades outside the contemporaneous BBO window, consistent with the ~60 ms average snapshot interval creating timing mismatches rather than data corruption.
+Multiple trade prints can share the same millisecond timestamp and are retained as separate observations. The third day contains more order-book gaps, consistent with lower observed activity. Some trade prints do not align exactly with the contemporaneous best bid and ask because the order-book feed is snapshot-based rather than a complete message-by-message reconstruction; this is treated as a timing limitation rather than as evidence of a crossed or corrupted book.
 
-### 2.2 Event ordering and no-look-ahead principle
+### 2.2 Event ordering and no-look-ahead design
 
-The simulator follows a chronological event loop. At each timestamp, it processes only market information that is observable at that point in the replay. A quote that is already resting before an external aggressive trade may be filled by that trade; a quote created after observing the trade cannot be credited with a fill from the same trade.
+The simulator processes market events chronologically and separates book updates, fill generation, and post-fill strategy updates.
 
-A conceptual event cycle is:
+For an **order-book event**, the engine:
 
-1. Read the next market-data event in timestamp order.
-2. Update the observable market state, including the current book, recent trades, and derived signals.
-3. Determine whether previously resting orders are eligible for fills under the stated fill and queue model.
-4. Update cash, inventory, fees, and order remaining quantities for any fills.
-5. Evaluate risk constraints, cancellation rules, and timing-guard conditions.
-6. Cancel invalid or stale orders, then submit replacement quotes when permitted.
-7. Record diagnostics for later analysis.
+1. updates the observable book state;
+2. finalises cancellations whose cancellation latency has elapsed;
+3. evaluates cancellation conditions for currently active orders;
+4. applies inventory-limit protection;
+5. generates and submits replacement quotations when allowed; and
+6. records portfolio and quote diagnostics at the configured sampling interval.
 
-The implementation must maintain a clear distinction between **market events that create fill opportunities** and **strategy decisions made after observing those events**. This separation prevents a common high-frequency backtest error: using a signal derived from an event to avoid, or profit from, the very fill that the event should already have caused.
+For a **trade event**, the engine:
 
-**✅ Verified.** `src/engine/engine.py`, `_handle_ob()` (line 211) and `_handle_trade()` (line 268).
+1. checks whether eligible resting orders can be filled by the observed aggressive trade;
+2. applies any fills to cash, inventory, fees, and remaining order quantity;
+3. notifies the strategy of fills; and
+4. updates market-trade-based risk signals.
 
-**OB event dispatch order** (`_handle_ob`):
-1. `OrderBook.update()` — update best bid/ask and quantities
-2. `OrderManager.sweep()` — finalize pending cancellations whose latency has elapsed
-3. `strategy.should_cancel()` for each open order — cancel stale orders
-4. Inventory hard-limit enforcement — cancel directionally-worsening orders if |inv| ≥ max_inventory
-5. `strategy.generate_quotes()` — new quotes (only if |inv| ≤ max_inventory)
-6. `OrderManager.place()` for each new order (order becomes fillable at ts + order_latency_ns)
-7. Portfolio snapshot (every `snapshot_every_n_ob=1000` OB events)
+A newly submitted order becomes fillable only after the configured order latency of **10 ms**. Therefore, a quote created after observing an order-book event at time \(T\) cannot receive a simulated fill from a trade at the same timestamp. Fill checks occur on trade events only, which prevents the strategy from observing a trade and retroactively avoiding the fill that the trade should have caused.
 
-**TRADE event dispatch order** (`_handle_trade`):
-1. `OrderManager.process_trade()` → fills → `Portfolio.apply_fills()`
-2. `strategy.on_fill()` for each fill
-3. `strategy.on_market_trade()` — risk signal update
+Cancellation also has a finite latency. A cancellation request is not treated as instant removal; the order remains subject to the modelled cancellation lifecycle until the cancellation becomes effective.
 
-**No-look-ahead guarantee:** Fill checks occur exclusively on TRADE events, which are separate from OB events. A new order placed during OB event processing at timestamp T becomes fillable only at T + `order_latency_ns` (10 ms = 10,000,000 ns). Same-timestamp OB–TRADE ties are resolved with OB first by `heapq.merge` iterator order — but the activation guard still prevents immediate fills. No strategy logic can observe a fill and retroactively reorder or suppress the quote that caused it.
+### 2.3 Missing or invalid-book handling
 
-### 2.3 Trading-time and missing-data handling
+When the order book is invalid, such as when best prices are missing or the book is crossed, the engine does not generate a new quote, cancel an existing quote, or record a new snapshot. Existing resting orders remain live until a later valid order-book event permits the strategy to reassess them.
 
-When the data stream contains a gap or an invalid book, the strategy does not infer unobserved market activity. Depending on the implementation, the engine either retains resting orders until the next valid event or cancels them as a risk-control measure. The chosen rule must be applied consistently and reported because stale resting orders are particularly exposed during data gaps.
-
-**✅ Verified.** `src/engine/engine.py` `_handle_ob()` lines 220–221; `src/execution/orderbook.py`.
-
-When `ob_state.is_valid` is False (crossed book or missing prices), `_handle_ob` returns immediately without calling should_cancel, generate_quotes, or recording a snapshot. **Outstanding orders remain active** during a gap — they are not automatically cancelled. This means a resting order can accumulate stale exposure across a data gap. The strategy's `max_order_age_s = 0.5 s` refresh rule mitigates this: any order older than 500 ms is force-cancelled at the next valid OB event, limiting maximum stale exposure to one snapshot cycle.
+The maximum order-age rule is **0.5 seconds**. Consequently, an order that survives a data gap is cancelled at the next valid order-book event if it has exceeded this age. This approach avoids inventing unobserved market activity during a gap, while making the remaining stale-order exposure explicit.
 
 ---
 
@@ -103,39 +85,40 @@ When `ob_state.is_valid` is False (crossed book or missing prices), `_handle_ob`
 
 ### 3.1 Objective
 
-The strategy seeks to earn passive spread capture while keeping inventory close to a neutral target and reducing exposure to short-horizon adverse selection. It does not attempt to predict the medium-term direction of ETH. Instead, it uses top-of-book information to shift the quoting centre modestly when immediate order-flow pressure is informative.
+The strategy seeks to capture passive spread while keeping inventory near a neutral target and reducing exposure to short-horizon adverse selection. It is not intended to forecast medium-term ETH direction.
 
-The primary design components are:
+Its main components are:
 
 1. a microprice-based reference price;
-2. a volatility-aware base spread;
-3. inventory-aware quote skew and exposure limits;
-4. quote cancellation and replacement logic; and
-5. a timing guard based on changes in order-book imbalance.
+2. a volatility-aware quoted spread;
+3. inventory-aware quote skew and hard exposure limits;
+4. conditional cancellation and replacement; and
+5. a timing guard based on rapid changes in order-book imbalance.
 
 ### 3.2 Reference price: microprice
 
-Let \(b_t\) and \(a_t\) denote the best bid and best ask, and let \(q^b_t\) and \(q^a_t\) denote the displayed quantities at those levels. The mid-price is
+Let \(b_t\) and \(a_t\) be the best bid and ask, and let \(q_t^b\) and \(q_t^a\) be displayed quantities at those levels. The mid-price is
 
 \[
 m_t = \frac{a_t+b_t}{2}.
 \]
 
-The strategy uses the top-of-book microprice as its main reference price:
+The primary reference price is the top-of-book microprice:
 
 \[
-\mu_t = \frac{a_t q^b_t + b_t q^a_t}{q^b_t+q^a_t}.
+\mu_t = \frac{a_t q_t^b+b_t q_t^a}{q_t^b+q_t^a}.
 \]
 
-When bid-side depth is relatively larger, \(\mu_t\) moves toward the ask; when ask-side depth is relatively larger, it moves toward the bid. This is an intentionally small and local adjustment, not a directional forecast model.
-
-The associated top-of-book order-book imbalance is
+The associated order-book imbalance is
 
 \[
-\operatorname{OBI}_t = \frac{q^b_t-q^a_t}{q^b_t+q^a_t}.
+\operatorname{OBI}_t =
+\frac{q_t^b-q_t^a}{q_t^b+q_t^a}.
 \]
 
-The ablation study found that microprice materially outperformed a mid-price reference over the three-day sample. The cumulative difference between the microprice and mid-price variants was **+85.5 USD**, with daily differences of **+26.7 USD**, **+21.1 USD**, and **+37.7 USD** on 19, 20, and 21 March respectively. This result is consistent with microprice reducing adverse selection when displayed top-of-book depth is imbalanced.
+When bid-side depth is relatively larger, the microprice moves toward the ask; when ask-side depth is relatively larger, it moves toward the bid. This is a local adjustment to the quoting centre, not a directional forecast model.
+
+A separate V1 ablation compared the microprice reference with a simple mid-price reference while holding the remaining V1 logic fixed:
 
 | Date | V1: microprice | V1: mid-price | Difference |
 |---|---:|---:|---:|
@@ -144,263 +127,230 @@ The ablation study found that microprice materially outperformed a mid-price ref
 | 2026-03-21 | +15.00 | -22.70 | +37.70 |
 | **Total** | **+26.05** | **-59.50** | **+85.55** |
 
-The small rounding difference between +85.5 and +85.55 reflects reporting precision.
+The result is consistent with microprice reducing exposure to immediate adverse selection when displayed top-of-book depth is imbalanced. These figures come from the V1 reference-price ablation and should not be compared directly with the later timing-guard run, which uses a different experimental configuration and PnL decomposition.
 
 ### 3.3 Quoting rule
 
-Let \(I_t\) be signed inventory, where a positive value denotes a long position. A compact representation of the quoting logic is:
+Let \(I_t\) denote signed inventory, with positive values denoting a long position. The implemented half-spread is
 
 \[
-r_t = \mu_t - \kappa_I I_t,
+h_t = h_0+\lambda_\sigma \sigma_t+w_t,
+\]
+
+where \(h_0\) is the base half-spread, \(\sigma_t\) is the short-horizon volatility estimate, \(\lambda_\sigma\) is the volatility multiplier, and \(w_t\) is an additional risk widening term when active.
+
+The quote skew is
+
+\[
+s_t =
+\gamma_I (I_t-I_t^{\ast})
+-
+\gamma_{\mathrm{OBI}}\operatorname{OBI}_t\mu_t,
+\]
+
+where \(I_t^{\ast}\) is the inventory target. The final configuration uses \(I_t^{\ast}=0\) because the funding-based target adjustment is disabled.
+
+Bid and ask quotations are then
+
+\[
+p_t^{bid} = \operatorname{round}(\mu_t-h_t-s_t, 8),
 \]
 
 \[
-h_t = h_0 + h_{\sigma,t},
+p_t^{ask} = \operatorname{round}(\mu_t+h_t-s_t, 8).
 \]
 
-\[
-p^{bid}_t = \operatorname{roundDown}(r_t-h_t), \qquad p^{ask}_t = \operatorname{roundUp}(r_t+h_t).
-\]
+For a long inventory, the inventory term shifts both quotes downward, making the strategy relatively more willing to sell and less willing to buy. The OBI term makes a smaller adjustment in the direction implied by current top-of-book pressure.
 
-Here, \(r_t\) is the inventory-adjusted reservation price, \(h_t\) is the half-spread, \(h_0\) is the minimum half-spread, and \(h_{\sigma,t}\) widens the quote when short-horizon volatility is elevated. For a long inventory, the reservation price is shifted downward: the strategy becomes relatively more willing to sell and less willing to buy. For a short inventory, the opposite occurs.
+The simulator rounds quote prices to eight decimal places. It does **not** explicitly discretise prices to a specified exchange tick grid. This is a modelling simplification and should be borne in mind when interpreting quote placement granularity.
 
-The actual code may implement the same economic effect through side-specific quote offsets rather than an explicit reservation-price formula. The required property is the same: inventory must skew new quotes toward reducing, rather than adding to, existing directional exposure.
-
-**✅ Verified.** `src/strategy/mm_v1.py` `generate_quotes()` lines 258–313; final config `configs/mm_v1_q00_dobi.yaml`.
-
-```python
-# src/strategy/mm_v1.py lines 278–288
-half_spread = base_spread + vol_adj * vol + risk_widen   # risk_widen=0 normally
-target_inv  = 0.0  # k_funding=0 in final config
-inv_gap     = inventory - target_inv
-obi_skew    = gamma_obi * obi * ref_price
-inv_skew    = gamma_inv * inv_gap
-skew        = inv_skew - obi_skew
-bid_price   = ref_price - half_spread - skew
-ask_price   = ref_price + half_spread - skew
-```
-
-**Rounding:** `round(bid_price, 8)` and `round(ask_price, 8)` (Python float, 8 decimal places). **⚠️ Inconsistency with appendix text:** The appendix formula shows `roundDown` / `roundUp` to the nearest tick. The actual implementation rounds to 8 decimal places, which is effectively no tick-level rounding. The exchange accepts sub-tick limit prices; in practice bid and ask prices are placed at non-integer tick values. This does not affect fill logic but should be noted.
-
-| Parameter | Config key | Final value |
-|---|---|---:|
-| Base half-spread | `base_spread` | 0.08 USD |
-| Volatility multiplier | `vol_adj` | 1.0 |
-| Vol lookback | `vol_window_s` | 30.0 s |
-| Inventory skew | `gamma_inv` | 0.01 USD/ETH |
-| OBI skew | `gamma_obi` | 2 × 10⁻⁵ |
-| Quote size | `order_qty_base` | 0.1 ETH |
+| Parameter | Final value |
+|---|---:|
+| Base half-spread | 0.08 USD |
+| Volatility multiplier | 1.0 |
+| Volatility lookback | 30.0 seconds |
+| Inventory skew | 0.01 USD/ETH |
+| OBI skew | \(2\times10^{-5}\) |
+| Base quote size | 0.1 ETH |
 
 ### 3.4 Inventory controls and replace-mode order management
 
-Inventory is constrained by a maximum absolute exposure. New orders are permitted only when their potential fills do not breach the intended risk limit under the implementation's stated exposure rule.
+Inventory is subject to a hard maximum absolute exposure of **5.0 ETH**. When this limit is reached, orders that would increase the existing directional exposure are cancelled or suppressed.
 
-An important implementation correction was the introduction of **replace-mode** quote management. Earlier logic could leave multiple stale orders outstanding as market conditions changed, allowing exposure to accumulate in a way that was inconsistent with the intended inventory limit. In replace mode, an existing quote is cancelled or explicitly superseded before a new quote on the same side is placed. This produces a clearer one-quote-per-side state and makes outstanding exposure easier to reason about.
+The strategy uses replace-mode order management to avoid leaving a stack of stale orders resting as market conditions change. A quote is cancelled or superseded before the next desired quote on that side is placed. Because cancellation has a finite latency, a short overlap can remain while cancellation is pending; the hard inventory control separately limits the resulting exposure.
 
-The economic objective is not simply to cap end-of-event inventory. It is to prevent the order book from containing a hidden stack of stale orders that could all be executed after the strategy has changed its view or inventory target.
+The purpose of replace mode is therefore not to guarantee that no temporary overlap can ever occur. It is to prevent stale orders from accumulating as a persistent and hidden source of inventory risk.
 
 ### 3.5 Timing guard: change in order-book imbalance
 
-The timing guard is designed to avoid leaving the vulnerable side of the market quoted when the top-of-book imbalance changes sharply. Define a short-horizon imbalance change as
+The timing guard responds to a rapid change in top-of-book imbalance:
 
 \[
-\Delta\operatorname{OBI}_t = \operatorname{OBI}_t - \operatorname{OBI}_{t-\Delta t}.
+\Delta \operatorname{OBI}_t =
+\operatorname{OBI}_t-\operatorname{OBI}_{t-1}.
 \]
 
-A strongly positive \(\Delta\operatorname{OBI}\) indicates a rapid relative strengthening of displayed bid-side depth. In such a state, a stale ask quote is more likely to be adversely selected if the market moves upward. Conversely, a strongly negative \(\Delta\operatorname{OBI}\) makes a stale bid quote more vulnerable during downward pressure.
+A strongly positive change indicates a rapid relative strengthening of displayed bid-side depth; a strongly negative change indicates the converse. In such conditions, the guard selectively reduces passive exposure on the side most vulnerable to short-horizon adverse selection.
 
-The preferred specification from the diagnostic study is a **dOBI-only guard** with a threshold of **0.3**; the additional quantity-drop filter is disabled in the default configuration. The guard should be understood as selective quote suppression or cancellation, not as a signal to take a directional market position.
+The preferred specification is a **dOBI-only** guard with threshold **0.3**. The optional quantity-drop filter is disabled in the final configuration.
 
-A combined variant that includes both dOBI and a quantity-drop condition was also examined. The combined rule is not the preferred default on the main configuration, but it produced more stable behaviour under a less optimistic queue-position assumption in some diagnostics. This matters because the apparent end-of-day improvement of dOBI-only at queue position \(q=0.5\) contained a larger directional inventory component.
+The guard is a risk-control mechanism, not a directional trading signal. Its intended role is to avoid keeping a vulnerable passive quote live during a sharp imbalance transition. A combined dOBI-plus-quantity-drop variant was also studied. It was not selected as the default, although it was more stable in some diagnostics under a less optimistic queue-position assumption.
 
 ### 3.6 Funding-rate treatment
 
-Funding is included in the PnL accounting. With positive funding defined as a payment from longs to shorts, the funding cash flow over a funding interval is represented as
+Funding is included as a periodic cash adjustment based on signed inventory, the relevant mark price, and the observed funding rate. It is reported separately from trading PnL.
 
-\[
-\operatorname{FundingPnL}_t = -I_t \times M_t \times f_t,
-\]
-
-where \(M_t\) is the mark price and \(f_t\) is the applicable funding rate. The sign convention must be checked against the raw data source and code.
-
-Funding can also be used as a slow-moving inventory-target adjustment. This mechanism was tested but is **not enabled in the recommended default strategy**. In the present sample, the core objective is short-horizon passive market making; using funding as an inventory target added complexity without a sufficiently robust improvement.
+Funding was also tested as a slow-moving inventory-target adjustment. That feature is disabled in the recommended configuration because it did not produce a sufficiently robust improvement in this short-horizon market-making setting.
 
 ---
 
 ## 4. Order Lifecycle and Fill Simulation
 
-### 4.1 Order state machine
+### 4.1 Order state model
 
-Each simulated order is tracked with, at minimum, the following fields:
-
-| Field | Description |
-|---|---|
-| Order ID | Unique simulation identifier |
-| Side | Buy or sell |
-| Limit price | Submitted passive price |
-| Original quantity | Quantity requested at placement |
-| Remaining quantity | Quantity not yet filled |
-| Placement timestamp | Time at which the order became eligible to rest |
-| Status | Active, partially filled, filled, cancelled, or replaced |
-| Queue-ahead estimate | Displayed quantity assumed to be ahead of the strategy order |
-
-The permitted state transitions are:
+Each simulated order records its side, price, original quantity, remaining quantity, activation time, status, and modelled queue position. The relevant state transitions are:
 
 ```text
-new -> active -> partially_filled -> filled
-             |          |
-             v          v
-          cancelled   cancelled
+new -> active -> partially filled -> filled
+             |             |
+             v             v
+          cancelled     cancelled
              |
              v
-          replaced
+         superseded
 ```
 
-An order is removed from the active set immediately when it is filled, cancelled, or superseded. Partial fills reduce remaining quantity but preserve the original placement and queue assumptions unless the implementation explicitly refreshes the queue estimate.
+An order is removed from the active set once it is filled or once its cancellation becomes effective. Partial fills immediately reduce remaining quantity and update the portfolio.
 
 ### 4.2 Passive-fill rule
 
-The simulator does not grant a fill merely because the market touches a quote price. A fill requires an externally observed trade at a compatible price and sufficient aggressive volume to consume the estimated queue ahead of the strategy order.
+The simulator does not grant a fill merely because the market touches a resting limit price. A fill requires:
 
-For a buy order resting at the bid, eligible sell-initiated trade volume at that price first consumes the volume assumed to be ahead in the queue. Only the residual volume can fill the strategy's order. The sell-order case is symmetric.
+1. an active order whose activation latency has elapsed;
+2. an observed trade with a compatible execution direction and price; and
+3. sufficient eligible aggressive volume after the modelled queue ahead of the strategy order has been consumed.
 
-Let \(V^{trade}_t\) be eligible trade volume, \(V^{ahead}_t\) the queue-ahead volume, and \(V^{rem}_t\) the remaining order quantity. The simulated fill quantity is
+For a buy order resting at the bid, sell-initiated trade volume must consume the estimated queue ahead before the strategy order can fill. The sell-order case is symmetric. A simplified representation is
 
 \[
-V^{fill}_t = \min\left(V^{rem}_t,\; \max\left(0, V^{trade}_t-V^{ahead}_t\right)\right).
+V_t^{fill}
+=
+\min\left(
+V_t^{rem},
+\max(0,V_t^{eligible}-V_t^{ahead})
+\right),
 \]
 
-When the relevant trade volume is insufficient, the order remains unfilled or partially filled. This is important: a passive quote can be economically attractive on paper but realistically difficult to execute if it sits behind substantial displayed liquidity.
+where \(V_t^{rem}\) is remaining order quantity, \(V_t^{eligible}\) is compatible aggressive trade volume, and \(V_t^{ahead}\) is the modelled displayed quantity ahead of the order.
+
+This mechanism permits no fill, partial fill, or full fill. It is intentionally more conservative than a touch-fill assumption.
 
 ### 4.3 Queue-position assumption
 
-The simulator uses a simplified queue model. At placement, queue-ahead volume is approximated as a fraction \(q\) of displayed depth at the relevant price level:
+Queue-ahead volume is modelled as a fraction \(q\) of displayed depth at the order's price level:
 
 \[
-V^{ahead}_t = q \times V^{displayed}_t.
+V_t^{ahead}=q\times V_t^{displayed}.
 \]
 
-The parameter \(q\) is a modelling assumption, not an observed exchange queue position:
+The parameter \(q\) is an execution assumption, not an observed queue position.
 
 | Queue setting | Interpretation |
 |---:|---|
 | \(q=0\) | Optimistic queue-front assumption |
-| \(0<q<1\) | Strategy is assumed to sit behind a fraction of displayed depth |
+| \(0<q<1\) | The strategy is behind a fraction of displayed depth |
 | Larger \(q\) | More conservative execution assumption and lower fill probability |
 
-Queue sensitivity is one of the most consequential robustness checks in this project. Under the optimistic \(q=0\) assumption, the strategy can be profitable. Under deeper queue assumptions, absolute PnL becomes negative. This does not invalidate the strategy logic, but it materially limits the strength of any headline profitability claim: execution priority is a first-order driver of the result.
+Queue sensitivity is one of the most important results in this study. The strategy can be profitable under the optimistic \(q=0\) assumption, but absolute PnL becomes negative under deeper queue assumptions. This materially limits any headline profitability claim: queue priority is a first-order driver of the outcome.
 
-The report therefore treats queue position as a sensitivity dimension rather than a calibrated fact. Live exchange data with order-level queue information would be required to estimate it credibly.
+### 4.4 Cancellation and stale-order control
 
-### 4.4 Partial fills, cancellations, and stale orders
+The final configuration uses conditional cancellation and replacement. The principal triggers are:
 
-Partial fills update inventory and cash immediately for the executed quantity. The unfilled remainder can remain active until one of the following occurs:
+| Trigger | Final rule |
+|---|---|
+| Reference-price drift | Cancel when the reference price moves by at least 0.1 USD |
+| Order age | Cancel when an order has rested longer than 0.5 seconds |
+| Temporary risk widening | Cancel or restrict exposure while the short-lived risk guard is active |
+| Static OBI cancellation threshold | Disabled in the final configuration |
 
-- it is fully filled;
-- it violates a cancellation condition;
-- it is replaced by a new desired quote;
-- an inventory or timing guard blocks continued exposure; or
-- the replay reaches its terminal timestamp.
-
-The cancellation logic can respond to reference-price drift, inventory changes, quote age, or a timing-guard trigger. A separate smart-cancel experiment was performed, but the tested configuration underperformed an always-cancel benchmark. It is therefore not presented as a confirmed improvement in the recommended configuration.
-
-**✅ Verified.** `src/strategy/mm_v1.py` `should_cancel()` lines 315–347; `configs/mm_v1_q00_dobi.yaml`.
-
-The final configuration uses **smart-cancel** with four triggers (checked in order):
-
-| Trigger | Code condition | Final config value |
-|---|---|---|
-| Reference-price drift | `abs(ref - last_ref_price) >= cancel_drift_ticks × tick_size` | 1.0 × 0.1 = **0.1 USD** |
-| Order age | `ts - ts_active > max_order_age_ns` | **0.5 s** (500 ms) |
-| Risk-guard active | `ts < risk_widen_until_ts` | momentary (5 s after large trade) |
-| OBI threshold | `obi_cancel_threshold > 0` | **disabled** (= 0.0) |
-
-With `cancel_drift_ticks = 1.0` and `tick_size = 0.1`, any reference-price move of ≥ 0.1 USD triggers a cancel-and-replace. Given ETH moves of several USD per minute, the effective behaviour is close to always-cancel in fast markets. The deliberately-tested always-cancel configuration (`max_order_age_s → 0`) was not the recommended default; the 0.5 s age cap is the primary stale-order control.
+A separate comparison found that this smart-cancel policy did not outperform the tested always-cancel benchmark. Accordingly, conditional cancellation is presented as an order-control mechanism, not as a confirmed source of additional PnL. The evidence supports keeping stale-quote exposure visible and controlled; it does not establish a universally optimal cancellation frequency.
 
 ---
 
 ## 5. Inventory, Cash, and PnL Accounting
 
-### 5.1 Source-of-truth accounting
+### 5.1 Accounting convention
 
-The source of truth is signed inventory and cash. Let \(Q_t\) be signed position, \(C_t\) cash, and \(M_t\) the mark price. For a buy fill of quantity \(v\) at price \(p\) with fee \(F\),
+The source of truth is signed inventory and cash. For a buy fill of quantity \(v\) at price \(p\),
 
 \[
-Q_{t+1}=Q_t+v, \qquad C_{t+1}=C_t-vp-F.
+Q_{t+1}=Q_t+v,
+\qquad
+C_{t+1}=C_t-vp-\text{fee}.
 \]
 
 For a sell fill,
 
 \[
-Q_{t+1}=Q_t-v, \qquad C_{t+1}=C_t+vp-F.
+Q_{t+1}=Q_t-v,
+\qquad
+C_{t+1}=C_t+vp-\text{fee}.
 \]
 
-Funding payments are applied directly to cash at the relevant funding timestamps. Mark-to-market equity is then
+Maker fees or rebates are applied at fill time. In the reported decomposition, trading fees and rebates are incorporated in realized trading PnL rather than shown as a separate line item. Funding is reported separately.
+
+The mark-to-market equity identity is
 
 \[
-E_t = C_t+Q_tM_t.
+E_t=C_t+Q_tM_t,
 \]
 
-This identity is the primary reconciliation check. The change in equity must equal the accumulated trading PnL, fees, and funding, subject only to rounding.
+where \(M_t\) is the current mark price. This is the principal reconciliation check.
 
 ### 5.2 Realized and unrealized PnL
 
-The report separates realized and unrealized PnL to distinguish actual spread capture from a mark-to-market gain caused by residual directional inventory.
+The reported PnL decomposition is:
 
-- **Realized PnL** is generated when an existing position is reduced or closed at a price different from its recorded entry cost, net of trading fees.
-- **Unrealized PnL** is the mark-to-market value of any remaining inventory at the reporting timestamp.
-- **Funding PnL** is the cash transfer associated with perpetual-futures funding.
-- **Fee PnL** is reported separately or netted consistently into trading PnL; the chosen presentation must be stated once and used throughout.
+- **Realized PnL:** PnL from inventory that has been reduced or closed, net of trading fees and rebates.
+- **Unrealized PnL:** Mark-to-market PnL on the remaining inventory.
+- **Funding PnL:** Periodic funding cash flow.
+- **Total PnL:** Realized PnL + Unrealized PnL + Funding PnL.
 
-A weighted-average entry price is suitable for reporting realized and unrealized PnL, provided that the total reconciles to the cash-and-inventory equity identity above. The appendix should not rely on a lot-accounting convention alone; the equity reconciliation is the stronger audit test.
+The implementation uses average cost for the realized/unrealized split. The more important audit condition is that the decomposition reconciles with the cash-and-inventory equity identity.
 
 ### 5.3 End-of-day treatment
 
-The primary backtest result uses mark-to-market treatment for any residual inventory at the end of a reporting day. It does not assume that a remaining position can be closed for free. The end-of-day mark price and residual inventory are therefore reported explicitly.
+Residual end-of-day inventory is marked at the final available order-book mid-price:
 
-Where a liquidation sensitivity is shown, it should apply an explicit executable exit assumption, such as crossing the spread and paying the relevant taker fee. Such a sensitivity is useful because a strategy with positive mark-to-market PnL can still be unattractive if its residual inventory is costly to unwind.
+\[
+M_{\mathrm{EOD}} =
+\frac{\text{best bid}_{\mathrm{last}}+\text{best ask}_{\mathrm{last}}}{2}.
+\]
 
-The distinction is especially relevant in the timing-guard diagnostics: at queue position \(q=0.5\), part of the apparent end-of-day benefit of dOBI-only is attributable to directional inventory rather than purely to realized passive spread capture.
+The primary result is therefore mark-to-market rather than an assumed free liquidation.
 
-**✅ Verified.** `src/run_backtest.py` lines 120–132.
+A secondary **EOD net PnL** sensitivity deducts
 
-```python
-eod_inv     = engine.portfolio.inventory          # signed ETH at session end
-last_mid    = snapshots[-1].mid_price             # last snapshot mid = (bid+ask)/2
-taker_fee   = ex_cfg["taker_fee"]                 # 0.0005
-forced_cost = abs(eod_inv) * last_mid * taker_fee # cost of market-order exit
-net_pnl_eod = metrics["total_pnl"] - forced_cost  # deducted from reported total
-```
+\[
+|Q_{\mathrm{EOD}}| \times M_{\mathrm{EOD}}
+\times 0.0005
+\]
 
-**EOD mark convention:** last portfolio snapshot `mid_price = (best_bid + best_ask) / 2`. **No position is actually force-flattened** in the simulation — `net_pnl_eod` is a post-hoc deduction, not a live trade. The forced-cost uses `taker_fee = 0.0005` (0.5 bps), crossing half the spread is not separately charged. This is a conservative single-fee estimate; actual liquidation cost would also include adverse price impact and the bid-ask spread itself.
+to approximate the taker fee associated with closing the residual position. No actual terminal trade is inserted into the simulation. The adjustment does not separately charge bid-ask crossing or market impact, so it is a limited fee-based liquidation sensitivity rather than a full executable liquidation model.
 
-### 5.4 PnL reconciliation table
+### 5.4 Daily reconciliation
 
-Every daily result should reconcile as follows:
+For the final \(q=0.0\), dOBI-guard run:
 
-| Component | Definition |
-|---|---|
-| Realized trading PnL | Profit/loss from closed inventory, before or after fees as stated |
-| Unrealized PnL | Mark-to-market gain/loss on residual inventory |
-| Fees | Maker/taker fees paid by executed orders and any terminal liquidation |
-| Funding | Periodic perpetual funding cash flow |
-| Net PnL | Sum of the components above |
-| Equity change | \(E_{end}-E_{start}\), which must match net PnL within rounding |
-
-**✅ Verified.** `src/portfolio/portfolio.py` lines 42–47.
-
-The accounting identity is `total_pnl = realized_pnl + unrealized_pnl + funding_pnl`, where `unrealized_pnl = inventory × (mid_price − avg_cost)`. This holds exactly in the implementation (no floating-point reconciliation error above 1e-10 in any run).
-
-Final run daily reconciliation (q=0.0, dOBI guard):
-
-| Date | Realized | Unrealized | Funding | Total PnL | EOD net PnL |
+| Date | Realized PnL | Unrealized PnL | Funding PnL | Total PnL | EOD net PnL |
 |---|---:|---:|---:|---:|---:|
-| 2026-03-19 | +14.87 | −0.66 | −0.05 | **+14.17** | +13.48 |
-| 2026-03-20 | +22.25 | −3.19 | +0.02 | **+19.08** | +16.73 |
-| 2026-03-21 | +24.17 | +6.92 | −0.38 | **+30.72** | +29.89 |
-| **3-day** | **+61.29** | **+3.07** | **−0.41** | **+63.97** | **+60.10** |
+| 2026-03-19 | +14.87 | -0.66 | -0.05 | **+14.17** | +13.48 |
+| 2026-03-20 | +22.25 | -3.19 | +0.02 | **+19.08** | +16.73 |
+| 2026-03-21 | +24.17 | +6.92 | -0.38 | **+30.72** | +29.89 |
+| **Three days** | **+61.29** | **+3.07** | **-0.41** | **+63.97** | **+60.10** |
 
-Equity-change reconciliation: `E_end − E_start = total_pnl + initial_cash − initial_cash = total_pnl` ✓. Residual mismatch across all runs < 1e-9 USD (floating-point only).
+The three-day result is predominantly realized trading PnL. The small positive aggregate unrealized component should still not be interpreted as executable spread capture, because it reflects residual marked inventory.
 
 ---
 
@@ -408,93 +358,88 @@ Equity-change reconciliation: `E_end − E_start = total_pnl + initial_cash − 
 
 ### 6.1 Comparison philosophy
 
-The experiments are designed to isolate mechanisms, not to search indiscriminately for the highest backtest PnL. Each comparison changes one meaningful component while holding the rest of the strategy and simulation framework fixed as far as possible.
+The experiments are designed to isolate mechanisms rather than to search indiscriminately for the maximum backtest PnL. Each comparison changes one meaningful component while holding the rest of the strategy and simulator fixed as far as possible.
 
-The core questions are:
+The central questions are:
 
 1. Does microprice improve the quote reference relative to mid-price?
 2. Does the timing guard improve fill quality and reduce adverse selection?
-3. Is any improvement robust to queue assumptions, latency, and trading-cost changes?
-4. Does the PnL come from realized spread capture or residual directional inventory?
-5. Does a proposed risk-control feature remain beneficial out of sample?
+3. Do conclusions survive changes in queue assumptions, latency, and trading costs?
+4. Does apparent PnL come from realized passive trading or residual directional inventory?
+5. Does a risk-control feature remain helpful on data not used to select its threshold?
 
-### 6.2 Microprice versus mid-price ablation
+### 6.2 Microprice versus mid-price
 
-The microprice ablation replaces the microprice reference with the simple mid-price while keeping the remaining V1 logic unchanged. Over all three days, the microprice variant outperformed by approximately 85.5 USD.
+The microprice ablation replaces the microprice reference with mid-price while keeping the remaining V1 logic unchanged. Microprice outperformed mid-price on all three observed days, by **85.55 USD** in aggregate.
 
-The interpretation is not that top-of-book imbalance predicts a large price move. Rather, microprice shifts the strategy's resting quotes away from the side most exposed to immediate adverse selection. The daily consistency of the improvement is more informative than the aggregate number alone: the microprice variant was better on each of the three days.
+The economic interpretation is modest: top-of-book imbalance shifts the strategy's quote centre away from the side most exposed to immediate adverse selection. It is not evidence that the strategy forecasts large price moves.
 
 ### 6.3 Timing-guard diagnostics
 
-The timing-guard study evaluates variants including no guard, dOBI-only, and a combined dOBI plus quantity-drop rule. The recommended default is dOBI-only with threshold 0.3 and quantity-drop disabled.
+The timing-guard study compares no guard, dOBI-only, and combined dOBI-plus-quantity-drop variants. The selected default is dOBI-only with threshold 0.3.
 
-The dOBI-only rule improved trading quality across several diagnostics and was tested on a held-out day as well as under delay and cost perturbations. However, the conclusion is deliberately qualified:
+The dOBI-only rule improves realized market-making PnL and quote-quality diagnostics under the optimistic queue-front assumption. Its interpretation remains conditional:
 
-- its apparent end-of-day PnL improvement at \(q=0.5\) is partly directional-inventory dependent;
-- the combined guard was more stable in some conservative-queue comparisons;
-- the evidence supports dOBI as a useful timing-risk control, not as proof of a durable standalone predictive signal.
+- at \(q=0.5\), part of its apparent end-of-day PnL improvement is attributable to directional residual inventory;
+- the combined guard is more stable in some conservative-queue comparisons; and
+- the result supports dOBI as a timing-risk control, not as a standalone predictive alpha.
 
-The recommended presentation in the main report is therefore to show both realized-PnL and inventory-aware diagnostics, rather than presenting only end-of-day net PnL.
+For this reason, the main report should present realized PnL and inventory-aware diagnostics alongside end-of-day net PnL.
 
 ### 6.4 Queue-position sensitivity
 
-Queue sensitivity is a central negative result and should be shown prominently.
-
 | Scenario | Interpretation | Main finding |
 |---|---|---|
-| Queue front, \(q=0\) | Optimistic passive fill priority | Strategy can be profitable |
-| Intermediate queue, e.g. \(q=0.5\) | Strategy is behind part of displayed liquidity | Results weaken materially; inventory composition becomes more important |
+| Queue front, \(q=0\) | Optimistic passive fill priority | The strategy can be profitable |
+| Intermediate queue, e.g. \(q=0.5\) | The strategy is behind part of displayed liquidity | Results weaken materially; inventory composition matters more |
 | Deeper queue | Conservative passive execution | Absolute PnL becomes negative |
 
-This result demonstrates that the strategy's economic logic and the backtest's execution realism cannot be evaluated separately. A quote that would be attractive if filled may not be attractive after accounting for realistic queue competition.
+This is a central limitation, not a secondary caveat. The strategy's economic logic and its execution assumptions cannot be evaluated separately.
 
-### 6.5 Cancellation-policy comparison
+### 6.5 Cancellation and funding experiments
 
-A smart-cancel policy was tested using conditions such as reference-price drift, inventory movement, or timing-based refresh. In the current parameterization, smart cancel underperformed always-cancel. This is a useful finding: reducing cancellations is not automatically beneficial when stale quotes are precisely where adverse selection occurs.
+The smart-cancel comparison did not show a reliable improvement over the tested always-cancel benchmark. It is retained as a diagnostic result rather than presented as a production enhancement.
 
-The current evidence does not justify presenting smart cancel as a production improvement. It should be retained as a diagnostic branch and revisited only after queue calibration or additional market data are available.
+Funding remains included in accounting but is not used as the default inventory-target signal. The tested funding-target adjustment did not deliver enough robust improvement to justify its additional complexity.
 
-### 6.6 Funding-target experiment
-
-Funding was tested as an optional inventory-target signal. The experiment did not provide sufficiently robust evidence to include it in the recommended default. Funding remains included in PnL accounting, but it is not used as a primary short-horizon quoting signal.
-
-### 6.7 Robustness checks completed
-
-The following checks have been used to challenge, rather than simply support, the preferred configuration:
+### 6.6 Robustness checks
 
 | Check | What it tests | Interpretation |
 |---|---|---|
-| Price-reference ablation | Microprice vs. mid-price | Microprice is consistently better in the three-day sample |
-| Queue sensitivity | Dependence on execution priority | Results are highly queue-sensitive; profitability is not queue-robust |
-| Held-out-day test | Whether guard behaviour is confined to the tuning period | Supports, but does not prove, generalisation |
-| Delay sensitivity | Staleness of signals and quote updates | Tests whether edge survives modest implementation latency |
-| Cost sensitivity | Fee/slippage burden | Tests whether results depend on optimistic trading costs |
-| Realized vs. unrealized decomposition | Directional-inventory contribution | Prevents inventory mark-to-market from being mistaken for spread capture |
-| Cancellation comparison | Cost of stale quoting vs. reduced churn | Smart cancel is not currently superior |
+| Price-reference ablation | Microprice versus mid-price | Microprice was better on each observed day |
+| Queue sensitivity | Dependence on execution priority | Profitability is highly queue-sensitive |
+| Held-out-day test | Whether timing-guard behaviour is confined to the selection day | Supports, but does not prove, generalisation |
+| Delay sensitivity | Signal and quote staleness | Tests whether benefit survives modest latency |
+| Cost sensitivity | Dependence on fee economics | Results require maker rebates |
+| Realized/unrealized decomposition | Directional inventory contribution | Prevents residual inventory from being mistaken for spread capture |
+| Cancellation comparison | Stale-quote protection versus churn | Smart cancel is not currently superior |
 
-**✅ Verified.** Configs: `configs/mm_v1_lat*.yaml`, `configs/mm_v1_cost*.yaml`, `configs/mm_v1_dobi_thr*.yaml`.
+**Latency sensitivity**  
+Three-day realized market-making PnL, \(q=0\):
 
-**Latency sensitivity** (q=0.0, 3-day mm_realized PnL):
-
-| Latency | Base | dOBI | Δ(dOBI) |
+| Order latency | No guard | dOBI guard | Difference |
 |---:|---:|---:|---:|
 | 10 ms | +32.5 | +61.3 | **+28.8** |
 | 30 ms | +57.6 | +71.2 | **+13.6** |
 | 50 ms | +47.3 | +60.3 | **+13.0** |
 
-**Cost sensitivity** (q=0.0, 3-day mm_realized, Base):
+The absolute latency pattern is not monotonic, which is plausible in a small sample because latency changes both adverse-selection exposure and fill opportunities. The relevant result is that the dOBI variant remains better than the no-guard comparator across the tested delays.
 
-| Maker fee | mm_realized | Profitable? |
+**Cost sensitivity**  
+Three-day realized market-making PnL for the no-guard baseline, \(q=0\). A negative maker fee denotes a rebate.
+
+| Maker fee | Realized market-making PnL | Profitable? |
 |---:|---:|---|
-| −1 bps (−0.0001) | +32.5 | ✅ |
-| 0 bps (0.0) | −18.5 | ❌ |
-| +1 bps (+0.0001) | −69.8 | ❌ |
+| -1 bp | +32.5 | Yes |
+| 0 bp | -18.5 | No |
+| +1 bp | -69.8 | No |
 
-Break-even maker fee ≈ −0.4 bps. dOBI is profitable down to ≈ −0.2 bps.
+The baseline's estimated break-even is approximately a **0.4 bp maker rebate**. The dOBI variant has an estimated break-even of approximately a **0.2 bp maker rebate**. The strategy should therefore be interpreted as dependent on favourable maker-fee economics.
 
-**dOBI threshold sensitivity** (q=0.0, 3-day mm_realized):
+**dOBI threshold sensitivity**  
+Three-day realized market-making PnL, \(q=0\):
 
-| Threshold | mm_realized | vs Base (+32.5) |
+| dOBI threshold | Realized market-making PnL | Difference versus no guard |
 |---:|---:|---:|
 | 0.1 | +58.1 | +25.6 |
 | 0.2 | +60.5 | +28.0 |
@@ -502,149 +447,123 @@ Break-even maker fee ≈ −0.4 bps. dOBI is profitable down to ≈ −0.2 bps.
 | 0.4 | +59.7 | +27.2 |
 | 0.5 | +57.3 | +24.8 |
 
-**Held-out day:** Threshold 0.3 selected on Day 1 (03-19); validated on Days 2+3. Day 2: dOBI +22.3 vs Base +13.4 (Δ +8.9); Day 3: dOBI +24.2 vs Base +17.9 (Δ +6.3). Improvement present on both held-out days.
+The improvement is not concentrated at a single knife-edge threshold. Threshold 0.3 is selected because it is the best result in this local grid, not because it is assumed to be uniquely optimal.
+
+**Held-out validation**  
+Threshold 0.3 was selected on 19 March and evaluated on the subsequent two days:
+
+| Date | No guard | dOBI guard | Difference |
+|---|---:|---:|---:|
+| 2026-03-20 | +13.4 | +22.3 | +8.9 |
+| 2026-03-21 | +17.9 | +24.2 | +6.3 |
+
+The dOBI benefit is present on both held-out days, although two days remain far too little evidence to establish long-run generalisation.
 
 ---
 
 ## 7. Reproducibility and Reporting Protocol
 
-### 7.1 Recommended repository structure
+The final submission should allow a reviewer to identify the reported configuration, rerun the principal experiments, and inspect the outputs used in the report.
 
-```text
-README.md
-requirements.txt
-configs/
-  base.yaml
-  timing_guard.yaml
-src/
-  data/
-  strategy/
-  simulator/
-  analytics/
-scripts/
-  run_backtest.py
-  run_ablation.py
-  run_diagnostics.py
-results/
-  daily_pnl.csv
-  fills.csv
-  order_events.csv
-  diagnostics/
-docs/
-  Technical_Appendix.md
-  timing_guard_diagnostics.md
-```
-
-The exact folder names can differ, but the repository should make it easy to identify: (i) the final configuration used for reported results, (ii) the entry point for rerunning it, and (iii) the raw outputs used to generate tables and figures.
-
-### 7.2 Minimum run command
-
-The README should include one command that reproduces the final main-report run and separate commands for the principal ablations. For example:
-
-```bash
-python -m scripts.run_backtest --config configs/final_v1.yaml
-python -m scripts.run_ablation --experiment microprice_vs_mid
-python -m scripts.run_diagnostics --experiment timing_guard
-```
-
-Replace these examples with the actual commands used in the repository.
-
-### 7.3 Required output artifacts
-
-A complete run should produce, at minimum:
-
-| Output | Reason |
+| Artifact | Purpose |
 |---|---|
-| Daily PnL decomposition | Verifies accounting and day-to-day stability |
-| Fill log | Allows audit of price, size, side, fee, and timestamp |
-| Order-event log | Allows audit of placement, cancellation, replacement, and partial fills |
-| Inventory time series | Reveals directional risk and constraint breaches |
-| Quote and reference-price diagnostics | Supports adverse-selection analysis |
-| Configuration snapshot | Prevents parameter ambiguity |
-| Seed/environment metadata, if applicable | Supports deterministic replay |
+| `README.md` | Environment setup, data location, and commands for the final run and principal ablations |
+| `requirements.txt` | Dependency specification |
+| Final configuration file | Exact parameters for the reported dOBI \(q=0\) run |
+| Data-quality report | Pre-run validation of order-book and trade inputs |
+| Source code | Engine, execution model, portfolio accounting, and strategy logic |
+| Result tables and logs | Daily PnL, fills, order events, inventory, and diagnostics |
+| Supporting analysis | Microprice ablation, queue sensitivity, and timing-guard diagnostics |
+
+A reproducible run should retain:
+
+- the configuration snapshot;
+- daily PnL decomposition;
+- order placement, cancellation, and fill records;
+- inventory time series;
+- quote/reference-price diagnostics; and
+- the outputs used to create report figures and tables.
 
 ---
 
 ## 8. Limitations and Interpretation Boundaries
 
-This appendix makes the model assumptions explicit because they limit the strength of any performance claim.
-
 ### 8.1 Short sample
 
-The study covers only three trading days. The sample is adequate for debugging an event-driven framework and testing local mechanisms, but it is not adequate for estimating long-run Sharpe, capacity, or regime robustness.
+The study covers three trading days. This is enough to debug an event-driven framework and investigate local mechanisms, but not enough to estimate long-run Sharpe, capacity, regime robustness, or persistent alpha.
 
 ### 8.2 Simplified queue model
 
-Queue position is assumed rather than observed. The simulator does not reconstruct order-level queue arrivals, cancellations ahead of the strategy, hidden liquidity, exchange-specific priority rules, or self-induced queue changes. The queue-sensitivity result shows that this limitation is economically material.
+Queue position is assumed rather than observed. The simulator does not reconstruct order-level arrivals, cancellations ahead of the strategy, hidden liquidity, exchange-specific queue priority, or the strategy's own impact on queue position. The queue-sensitivity result shows that this limitation is economically material.
 
 ### 8.3 Incomplete exchange microstructure
 
-The simulator does not claim to reproduce every exchange rule, including all matching-engine details, latency distributions, order acknowledgement delays, rejects, self-trade prevention, maker/taker tier changes, liquidation mechanics, or temporary API/exchange outages.
+The simulator does not reproduce every exchange rule or live operational effect, including complete matching-engine behaviour, acknowledgement and cancellation distributions, order rejects, self-trade prevention, fee-tier changes, liquidation mechanics, and exchange/API outages.
 
-### 8.4 Data and timestamp limitations
+### 8.4 Snapshot and timestamp limitations
 
-L2 snapshots do not necessarily reveal all order-book changes between observations. Trade classification and timestamp alignment can be imperfect. Any inferred aggressor side, queue consumption, or stale-quote exposure should therefore be interpreted as model-based rather than directly observed.
+L2 snapshots do not reveal every book change between observations. Trade-side classification and trade/book alignment can therefore be imperfect. Any inferred queue consumption or stale-quote exposure is model-based rather than directly observed.
 
-### 8.5 Parameter selection and multiple testing
+### 8.5 Parameter selection risk
 
-The timing threshold and other parameters were explored on a limited sample. Even where a held-out-day test is included, the risk of overfitting remains. The appendix therefore emphasizes mechanism-level evidence, sensitivity analysis, and negative results rather than presenting the selected parameter as uniquely optimal.
+The dOBI threshold and other parameters were explored on a limited sample. The held-out check reduces, but does not eliminate, the risk of overfitting. The evidence should be read as mechanism-level support, not as proof that the selected threshold is optimal.
 
-### 8.6 Mark-to-market versus executable liquidation
+### 8.6 Price-grid and terminal-liquidation simplifications
 
-Positive end-of-day PnL can include gains on inventory that has not been closed. Residual exposure is reported separately, and any forced-liquidation comparison must include explicit crossing and fee assumptions. This distinction is particularly important in adverse-selection research, where a strategy can appear profitable merely because it is left holding a favourable directional position at the evaluation time.
+The simulator rounds quote prices to eight decimal places instead of explicitly enforcing an exchange tick grid. In addition, the EOD net-PnL adjustment charges a taker fee but does not model bid-ask crossing or price impact. These are practical simplifications that can affect executable performance.
+
+### 8.7 Mark-to-market versus executable PnL
+
+Positive end-of-day PnL can include gains on inventory that has not been closed. Residual inventory is therefore shown separately, and the fee-based EOD adjustment is reported as a sensitivity rather than as a claim of actual liquidation performance.
 
 ---
 
 ## 9. Conclusion
 
-The backtest provides a self-contained event-driven framework for studying passive ETH perpetual market making. The strongest findings are not simply the headline PnL numbers:
+The backtest provides a self-contained event-driven framework for studying passive ETH perpetual market making. The strongest conclusions are conditional rather than absolute:
 
-1. A microprice reference outperformed a simple mid-price reference consistently across the three observed days.
-2. Inventory-aware quoting and replace-mode order management are necessary to keep the strategy's exposure interpretable.
-3. A dOBI timing guard improves short-horizon quote-quality diagnostics under the tested configurations, while its apparent PnL benefit must be separated from residual inventory effects.
-4. Queue position is a first-order execution assumption. The strategy is profitable under optimistic queue priority but not under sufficiently conservative assumptions.
-5. The appropriate conclusion is therefore conditional: the strategy demonstrates a plausible microstructure mechanism and a transparent simulation framework, not a validated production alpha.
+1. Microprice outperformed a simple mid-price reference consistently across the three observed days.
+2. Inventory-aware quoting and replace-mode management make the strategy's exposure more interpretable and controllable.
+3. The dOBI timing guard improves realized market-making PnL under the tested queue-front assumption, but its benefit must be separated from residual inventory effects.
+4. Queue position is a first-order execution assumption: the strategy is profitable under optimistic queue priority but not under sufficiently conservative assumptions.
+5. The strategy demonstrates a plausible microstructure mechanism and a transparent simulation framework. It does not yet establish a deployable production alpha.
 
-This conditional conclusion is a feature rather than a weakness. It makes clear which parts of the result are supported by data and which require richer order-level information or a longer out-of-sample study before deployment.
+This framing is intentional. It distinguishes what is supported by the data from what requires longer samples, richer order-level information, and a more complete exchange model.
 
 ---
 
-## Appendix A. Parameter Table Template
+## Appendix A. Final Parameter Table
 
-Replace the placeholders below with the final reported configuration.
-
-| Parameter | Symbol / config key | Final value | Role |
+| Parameter | Configuration key | Final value | Role |
 |---|---|---:|---|
-| Base half-spread | `base_spread` | **0.08 USD** | Minimum compensation for passive quoting |
-| Volatility multiplier | `vol_adj` | **1.0** (× realized_vol_30s) | Widens quotes in fast markets |
-| Vol lookback | `vol_window_s` | **30.0 s** | Window for realized volatility estimate |
-| Inventory skew | `gamma_inv` | **0.01 USD/ETH** | Shifts reservation price toward inventory reduction |
-| OBI skew | `gamma_obi` | **2 × 10⁻⁵** | Microprice-alignment term (small by design) |
-| Maximum inventory | `max_inventory` | **5.0 ETH** | Hard exposure constraint |
-| Quote size (base) | `order_qty_base` | **0.1 ETH** | Per-side order size before inventory tapering |
-| Cancel drift threshold | `cancel_drift_ticks` × `tick_size` | **1.0 × 0.1 = 0.1 USD** | Cancel when ref price moves ≥ 1 tick |
-| Max order age | `max_order_age_s` | **0.5 s** | Force-cancel orders resting > 500 ms |
-| dOBI threshold | `dobi_guard_threshold` | **0.3** | Timing-guard trigger (|dOBI/dt| per second) |
-| Quantity-drop filter | `use_qty_drop_guard` | **false** (disabled) | Optional combined guard; enabled only for q≥0.5 |
-| Order latency | `order_latency_ms` | **10 ms** | Time from placement decision to fillable |
-| Cancel latency | `cancel_latency_ms` | **5 ms** | Time from cancel request to order removal |
-| Queue position | `queue_position_frac` | **0.0** (baseline) | Fraction of displayed depth ahead of strategy |
-| Maker fee | `maker_fee` | **−0.0001 (−1 bps)** | Rebate per maker fill |
-| Taker fee | `taker_fee` | **+0.0005 (+0.5 bps)** | EOD forced-liquidation cost assumption |
-| Funding target | `k_funding` | **0.0** (disabled) | Not used in recommended default |
+| Base half-spread | `base_spread` | 0.08 USD | Minimum compensation for passive quoting |
+| Volatility multiplier | `vol_adj` | 1.0 | Widens quotes when realised volatility rises |
+| Volatility lookback | `vol_window_s` | 30.0 s | Window for volatility estimate |
+| Inventory skew | `gamma_inv` | 0.01 USD/ETH | Shifts quotes toward inventory reduction |
+| OBI skew | `gamma_obi` | \(2\times10^{-5}\) | Small top-of-book imbalance adjustment |
+| Maximum inventory | `max_inventory` | 5.0 ETH | Hard exposure limit |
+| Base quote size | `order_qty_base` | 0.1 ETH | Per-side submitted quantity |
+| Cancel drift threshold | `cancel_drift_ticks` × `tick_size` | 0.1 USD | Refresh when reference price moves sufficiently |
+| Maximum order age | `max_order_age_s` | 0.5 s | Stale-order control |
+| dOBI threshold | `dobi_guard_threshold` | 0.3 | Timing-guard trigger |
+| Quantity-drop filter | `use_qty_drop_guard` | Disabled | Used only in combined-guard sensitivity tests |
+| Order latency | `order_latency_ms` | 10 ms | Delay before a new order becomes fillable |
+| Cancellation latency | `cancel_latency_ms` | 5 ms | Delay before a cancellation becomes effective |
+| Queue position | `queue_position_frac` | 0.0 | Baseline queue-front assumption |
+| Maker fee | `maker_fee` | -1 bp | Maker rebate per passive fill |
+| Taker fee | `taker_fee` | +5 bp | Fee used in EOD fee-based liquidation sensitivity |
+| Funding target coefficient | `k_funding` | 0.0 | Funding does not shift the default inventory target |
 
 ---
 
-## Appendix B. Final Pre-Submission Checklist
+## Appendix B. Submission Controls
 
-- [x] Every result in the main report can be regenerated from a committed configuration file.
-- [x] The event ordering is documented and has no same-event look-ahead.
-- [x] Every active order has a traceable placement, cancellation/replacement, and fill record.
-- [x] Partial fills update cash, inventory, fees, and remaining order quantity correctly.
-- [x] Daily equity change reconciles to realized PnL, unrealized PnL, fees, and funding.
-- [x] The report clearly states the end-of-day inventory treatment.
-- [x] The queue-position assumption is prominent and sensitivity results are included.
-- [x] The microprice-vs-mid ablation is reproduced exactly.
-- [x] The timing-guard result is shown with inventory-aware diagnostics, not only net PnL.
-- [x] Smart-cancel and funding-target negative findings are not omitted.
-- [x] All **[VERIFY IN CODE]** placeholders have been resolved before PDF export.
+- The final configuration is archived with the reported results.
+- Event ordering, activation latency, and cancellation latency are documented.
+- Order placement, cancellation, replacement, and fills are traceable in output logs.
+- Partial fills update cash, inventory, fees, and remaining order quantity immediately.
+- Daily PnL is decomposed into realized, unrealized, and funding components.
+- End-of-day inventory treatment and the fee-based EOD sensitivity are stated explicitly.
+- Queue-position sensitivity is shown prominently.
+- The microprice-versus-mid ablation and timing-guard diagnostics are reproducible from saved experiment outputs.
+- Negative findings for smart cancellation and funding-target adjustment are retained rather than omitted.
