@@ -1,0 +1,27 @@
+# ── Private / non-public files ──────────────────────────
+Description.docx
+README-中文.md
+submitplan.md
+3daysplan.md
+数据表.docx
+
+# ── Original data (not owned by you, ~171 MB) ──────────
+take-home-project/
+
+# ── Large output artifacts (audit / snapshots / fills) ─
+outputs/*/audit_*.json
+outputs/*/snapshots_*.json
+outputs/*/fills_*.json
+outputs/baseline/
+
+# ── Python cache ───────────────────────────────────────
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# ── OS files ───────────────────────────────────────────
+.DS_Store
+Thumbs.db
+
+# ── Temporary scripts ──────────────────────────────────
+scripts/gather_fig_data.py

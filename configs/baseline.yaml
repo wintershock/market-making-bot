@@ -1,0 +1,29 @@
+# ── Backtest boundaries ─────────────────────────────────────────────────────
+backtest:
+  dates:
+    - "2026-03-19"
+    - "2026-03-20"
+    - "2026-03-21"
+  data_root: "take-home-project/take-home-project/data"
+  initial_cash: 100000.0       # USD
+  max_inventory: 5.0           # ETH (absolute position limit)
+
+# ── Execution assumptions (explicit hypotheses) ───────────────────────────
+execution:
+  maker_fee: -0.0001           # maker rebate (negative = receive)
+  taker_fee:  0.0005           # taker fee
+  order_latency_ms: 10         # assumed order placement latency
+  cancel_latency_ms: 5         # assumed cancel latency
+
+# ── Strategy parameters (StubStrategy / placeholder) ──────────────────────
+strategy:
+  name: "stub"
+  # Fixed symmetric spread around mid (in price units)
+  half_spread: 0.5             # USD per side
+  order_qty: 0.1               # ETH per side
+
+# ── Output paths ──────────────────────────────────────────────────────────
+output:
+  baseline_dir: "outputs/baseline"
+  figures_dir: "outputs/figures"
+  logs_dir: "outputs/order_and_fill_logs"

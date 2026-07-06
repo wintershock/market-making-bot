@@ -1,0 +1,45 @@
+# k_funding 测试：轻微资金费率驱动库存偏向
+# 正 funding → 目标库存 -0.5 ETH；负 funding → 目标库存 +0.5 ETH
+
+backtest:
+  dates:
+    - "2026-03-19"
+    - "2026-03-20"
+    - "2026-03-21"
+  data_root: "take-home-project/take-home-project/data"
+  initial_cash: 100000.0
+  max_inventory: 5.0
+
+execution:
+  maker_fee: -0.0001
+  taker_fee:  0.0005
+  order_latency_ms: 10
+  cancel_latency_ms: 5
+  queue_position_frac: 0.0
+
+strategy:
+  name: "mm_v1"
+  base_spread: 0.08
+  gamma_inv: 0.01
+  gamma_obi: 0.00002
+  vol_adj: 1.0
+  order_qty_base: 0.1
+  vol_window_s: 30.0
+  momentum_window_s: 1.0
+  momentum_threshold: 0.0005
+  large_trade_pctl: 0.99
+  large_trade_window_n: 500
+  risk_widen_multiplier: 2.0
+  risk_widen_duration_s: 5.0
+  k_funding: 0.5                 # at funding=+1std → target_inv=-0.5 ETH
+  funding_rate_std: 0.0001       # normalization constant
+  use_microprice: true
+  cancel_drift_ticks: 1.0
+  tick_size: 0.1
+  max_order_age_s: 0.5
+  obi_cancel_threshold: 0.0
+
+output:
+  baseline_dir: "outputs/baseline"
+  figures_dir:  "outputs/figures"
+  logs_dir:     "outputs/kfunding"

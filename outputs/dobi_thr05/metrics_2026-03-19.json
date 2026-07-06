@@ -1,0 +1,18 @@
+{
+  "total_pnl": -6.284996785954808,
+  "realized_pnl": -5.591096603944029,
+  "unrealized_pnl": -0.5929191815533753,
+  "funding_pnl": -0.10098100045740427,
+  "n_fills": 3506,
+  "n_buys": 1714,
+  "n_sells": 1792,
+  "fill_volume_eth": 265.9187751490286,
+  "fill_volume_usd": 573055.3302371339,
+  "avg_inventory": 0.23976893896620172,
+  "std_inventory": 0.7882221946128092,
+  "max_inventory": 1.8042324538670516,
+  "min_inventory": -3.0362028711541456,
+  "n_inventory_breaches": 0,
+  "sharpe_approx": -0.0023195466107391693,
+  "max_drawdown": 90.24776161282966
+}

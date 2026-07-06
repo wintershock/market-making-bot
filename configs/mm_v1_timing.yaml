@@ -1,0 +1,49 @@
+# timing_guard 实验：在 V1-microprice 基础上叠加毫秒级下单时机过滤器
+# 控制变量：与 mm_v1.yaml 完全相同，仅加入 timing_guard 相关参数
+
+backtest:
+  dates:
+    - "2026-03-19"
+    - "2026-03-20"
+    - "2026-03-21"
+  data_root: "take-home-project/take-home-project/data"
+  initial_cash: 100000.0
+  max_inventory: 5.0
+
+execution:
+  maker_fee: -0.0001
+  taker_fee:  0.0005
+  order_latency_ms: 10
+  cancel_latency_ms: 5
+  queue_position_frac: 0.0
+
+strategy:
+  name: "mm_v1"
+  base_spread: 0.08
+  gamma_inv: 0.01
+  gamma_obi: 0.00002
+  vol_adj: 1.0
+  order_qty_base: 0.1
+  vol_window_s: 30.0
+  momentum_window_s: 1.0
+  momentum_threshold: 0.0005
+  large_trade_pctl: 0.99
+  large_trade_window_n: 500
+  risk_widen_multiplier: 2.0
+  risk_widen_duration_s: 5.0
+  k_funding: 0.0
+  funding_rate_std: 0.0001
+  use_microprice: true
+  cancel_drift_ticks: 1.0
+  tick_size: 0.1
+  max_order_age_s: 0.5
+  obi_cancel_threshold: 0.0
+  # ── timing_guard 参数 ───────────────────────────────────────────────────────
+  timing_guard: true
+  dobi_guard_threshold: 0.3   # |dOBI/s| 超过此值时压制方向性反侧挂单
+  qty_drop_frac: 0.5          # BBO qty 在一个 tick 内骤降 >50% 时压制同侧挂单
+
+output:
+  baseline_dir: "outputs/baseline"
+  figures_dir:  "outputs/figures"
+  logs_dir:     "outputs/timing_guard"

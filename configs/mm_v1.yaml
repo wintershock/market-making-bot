@@ -1,0 +1,47 @@
+# ── Backtest boundaries ─────────────────────────────────────────────────────
+backtest:
+  dates:
+    - "2026-03-19"
+    - "2026-03-20"
+    - "2026-03-21"
+  data_root: "take-home-project/take-home-project/data"
+  initial_cash: 100000.0       # USD
+  max_inventory: 5.0           # ETH (absolute position limit)
+
+# ── Execution assumptions (explicit hypotheses) ───────────────────────────
+execution:
+  maker_fee: -0.0001           # maker rebate (negative = receive)
+  taker_fee:  0.0005           # taker fee
+  order_latency_ms: 10         # assumed order placement latency
+  cancel_latency_ms: 5         # assumed cancel latency
+  queue_position_frac: 0.0     # queue model: 0=front(optimistic), 0.5=normal, 1.0=conservative
+
+# ── Strategy parameters (MMStrategyV1, see docs/mm_strategy_v1_design.md §7) ─
+strategy:
+  name: "mm_v1"
+  base_spread: 0.08            # USD, ~1 tick (docs §3.4: BBO spread is ~0.1 USD)
+  gamma_inv: 0.01               # USD per ETH of inventory gap
+  gamma_obi: 0.00002             # OBI-skew coefficient (obi_skew = gamma_obi * obi * ref_price;
+                                 # scaled ~1/ref_price so obi_skew stays comparable to base_spread)
+  vol_adj: 1.0                  # realized_vol_30s -> half_spread multiplier
+  order_qty_base: 0.1           # ETH per side, before inventory tapering
+  vol_window_s: 30.0
+  momentum_window_s: 1.0
+  momentum_threshold: 0.0005    # 5 bps move within momentum_window_s triggers guard
+  large_trade_pctl: 0.99
+  large_trade_window_n: 500
+  risk_widen_multiplier: 2.0
+  risk_widen_duration_s: 5.0
+  k_funding: 0.0                 # disabled by default; opt-in for funding-driven inventory target
+  funding_rate_std: 0.0001
+  use_microprice: true            # ablation switch: false = use plain mid price
+  cancel_drift_ticks: 1.0        # cancel order when ref moved >= N ticks since last placement
+  tick_size: 0.1                 # USD per tick (ETH-USDT ~0.1 USD)
+  max_order_age_s: 0.5           # force-cancel orders resting longer than this (seconds)
+  obi_cancel_threshold: 0.0      # OBI-based cancel threshold (0 = disabled)
+
+# ── Output paths ──────────────────────────────────────────────────────────
+output:
+  baseline_dir: "outputs/baseline"
+  figures_dir: "outputs/figures"
+  logs_dir: "outputs/improved"
